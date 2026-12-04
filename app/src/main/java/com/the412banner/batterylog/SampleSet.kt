@@ -29,11 +29,8 @@ class SampleSet(
         return p == PL_AC || p == PL_USB || p == PL_WIRELESS
     }
 
-    /** Watts; negative = drawing from the battery. NaN when voltage or current is missing. */
-    fun watts(i: Int): Float {
-        if (mv[i] <= 0 || ua[i] == 0) return Float.NaN
-        return (mv[i].toDouble() * ua[i].toDouble() / 1e9).toFloat()
-    }
+    /** Watts; negative = drawing from the battery. NaN when the voltage or current is missing or impossible. */
+    fun watts(i: Int): Float = BatteryUnits.watts(mv[i], ua[i])
 
     fun tempC(i: Int): Float {
         val v = temp[i].toInt()
@@ -102,6 +99,15 @@ class SampleSet(
             for (k in 0 until n) ua[k] = -ua[k]
         }
 
+        /** Rescales every current by [num] / [den] (used to undo a wrong µA / mA decision). */
+        fun scaleCurrent(num: Long, den: Long) {
+            if (num == den || den == 0L) return
+            for (k in 0 until n) {
+                val v = ua[k].toLong() * num / den
+                ua[k] = v.coerceIn(Int.MIN_VALUE + 1L, Int.MAX_VALUE.toLong()).toInt()
+            }
+        }
+
         fun build(): SampleSet = SampleSet(
             t.copyOf(n), cap.copyOf(n), mv.copyOf(n), ua.copyOf(n), chg.copyOf(n),
             temp.copyOf(n), status.copyOf(n), plug.copyOf(n), n,
@@ -143,6 +149,22 @@ object CsvLog {
         var firstUptime = -1L
         var dischPos = 0
         var dischNeg = 0
+        // Per-file unit evidence. The CSV carries voltage, current AND the energy counter, so a file
+        // written with the wrong current scale can be recognised — and corrected — from its own rows.
+        var prevT = Long.MIN_VALUE
+        var prevCap = -1
+        var prevStatus = SampleSet.ST_UNKNOWN
+        var prevPlug = SampleSet.PL_UNKNOWN
+        var prevMv = 0
+        var prevUa = 0
+        var prevEnergy = 0L
+        var viSum = 0.0
+        var energySum = 0.0
+        var energyPairs = 0
+        var batteryMs = 0L
+        var usedPct = 0
+        var batteryUaSum = 0.0
+        var batteryRows = 0
         val starts = IntArray(13)
         var pos = 0
         val len = text.length
@@ -172,10 +194,49 @@ object CsvLog {
                         val v = (num(text, starts[6], fEnd(6)) ?: 0L).toInt()
                         val i = (num(text, starts[7], fEnd(7)) ?: 0L).coerceIn(Int.MIN_VALUE.toLong(), Int.MAX_VALUE.toLong()).toInt()
                         val q = (num(text, starts[8], fEnd(8)) ?: 0L).toInt()
+                        val en = num(text, starts[9], fEnd(9)) ?: 0L
                         val tp = (num(text, starts[10], fEnd(10)) ?: -1000L).toInt()
                         if (epoch >= b.lastTime()) {
                             b.add(epoch, capV.toInt(), v, i, q, tp, st, pl)
                             if (st == SampleSet.ST_DISCHARGING && i != 0) { if (i > 0) dischPos++ else dischNeg++ }
+                            // Energy anchor: watts from the counter vs watts from V x I (current read as µA).
+                            if (prevT != Long.MIN_VALUE) {
+                                val dt = epoch - prevT
+                                if (prevStatus == st && prevPlug == pl && dt in 10_000..300_000 &&
+                                    prevEnergy > 0 && en > 0 && prevUa != 0 && i != 0 &&
+                                    BatteryUnits.plausibleVoltageMv(prevMv) && BatteryUnits.plausibleVoltageMv(v)
+                                ) {
+                                    val dE = kotlin.math.abs(en - prevEnergy)
+                                    if (dE in 1_000..5_000_000_000L) {
+                                        val vi = kotlin.math.abs(prevMv.toDouble() * prevUa) / 1e9
+                                        val pe = dE.toDouble() * 3.6e-3 / dt
+                                        if (vi > 0.0 && pe > 0.05) {
+                                            viSum += vi
+                                            energySum += pe
+                                            energyPairs++
+                                        }
+                                    }
+                                }
+                                // Level anchor: how much the level dropped while on battery.
+                                if (dt > 0 && dt <= Analysis.GAP_MS &&
+                                    !onCharger(st, pl) && !onCharger(prevStatus, prevPlug) && prevCap in 1..100
+                                ) {
+                                    val drop = prevCap - capV.toInt()
+                                    if (drop > 0) usedPct += drop
+                                    batteryMs += dt
+                                }
+                            }
+                            if (!onCharger(st, pl) && i != 0) {
+                                batteryUaSum += kotlin.math.abs(i).toDouble()
+                                batteryRows++
+                            }
+                            prevT = epoch
+                            prevCap = capV.toInt()
+                            prevStatus = st
+                            prevPlug = pl
+                            prevMv = v
+                            prevUa = i
+                            prevEnergy = en
                         }
                     }
                 }
@@ -185,7 +246,51 @@ object CsvLog {
         }
         // Some kernels report discharge current as positive; flip the whole file so negative = discharging.
         if (dischPos > dischNeg * 2 && dischPos > 3) b.negateCurrent()
+        // Then the scale — but only when both independent estimates agree, so a file that already reads
+        // correctly (or a device whose energy counter is itself odd) is left untouched.
+        when (unitVote(viSum, energySum, energyPairs, batteryMs, usedPct, batteryUaSum, batteryRows)) {
+            -1 -> b.scaleCurrent(1, 1000)
+            1 -> b.scaleCurrent(1000, 1)
+        }
         return Parsed(b.build(), firstUptime)
+    }
+
+    private fun onCharger(status: Byte, plug: Byte): Boolean =
+        status == SampleSet.ST_CHARGING || status == SampleSet.ST_FULL ||
+            plug == SampleSet.PL_AC || plug == SampleSet.PL_USB || plug == SampleSet.PL_WIRELESS
+
+    /**
+     * -1 = the stored current is 1000× too big (a µA value that was multiplied), +1 = 1000× too small
+     * (a mA value that was logged as µA), 0 = leave the file alone.
+     */
+    private fun unitVote(
+        viSum: Double,
+        energySum: Double,
+        energyPairs: Int,
+        batteryMs: Long,
+        usedPct: Int,
+        batteryUaSum: Double,
+        batteryRows: Int,
+    ): Int {
+        val votes = ArrayList<Int>(2)
+        if (energyPairs >= 5 && energySum > 0) {
+            val r = viSum / energySum
+            if (r > 100.0) votes += -1 else if (r < 0.01 && r > 0.0) votes += 1
+        }
+        var believed = 0.0
+        if (batteryRows >= 10 && usedPct >= 5 && batteryMs >= 300_000) {
+            // 5000 mAh assumed: coarse, but a 1000× error is impossible to confuse with a real battery.
+            val expected = 5_000.0 * usedPct / 100.0 / (batteryMs / 3_600_000.0)
+            believed = batteryUaSum / batteryRows / 1000.0
+            if (expected > 5.0 && believed > 0.0) {
+                val r = believed / expected
+                if (r > 100.0) votes += -1 else if (r < 0.01) votes += 1
+            }
+        }
+        if (votes.isEmpty() || !votes.all { it == votes[0] }) return 0
+        // Never scale a value up into nonsense.
+        if (votes[0] == 1 && believed > 0.0 && believed * 1000.0 > BatteryUnits.MAX_CURRENT_MA) return 0
+        return votes[0]
     }
 
     /** Parses a (possibly signed) integer in text[start, end); null when empty or not a number. */

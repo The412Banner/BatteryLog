@@ -8,6 +8,13 @@ import kotlinx.coroutines.flow.asStateFlow
 enum class ThemeMode { System, Light, Dark, Black }
 enum class TempUnit { C, F }
 
+/**
+ * The scale the kernel reports CURRENT_NOW in. Auto (the default) learns it from the data, because some
+ * phones report the charge counter and the current in different scales; the other two are the manual
+ * escape hatch for a device the detector cannot decide.
+ */
+enum class CurrentUnits { Auto, Micro, Milli }
+
 /** What the logging service should be doing; persisted so it can be restored after a reboot or an update. */
 enum class LogMode { Off, Auto, Manual }
 
@@ -15,6 +22,7 @@ data class AppSettings(
     val theme: ThemeMode = ThemeMode.System,
     val dynamicColor: Boolean = false,
     val tempUnit: TempUnit = TempUnit.C,
+    val currentUnits: CurrentUnits = CurrentUnits.Auto,
     val sampleSeconds: Int = 30,
     val resumeAfterRestart: Boolean = true,
     val chargeAlarm: Boolean = false,
@@ -70,6 +78,7 @@ class SettingsStore(context: Context) {
             theme = enumOf("theme", ThemeMode.values(), d.theme),
             dynamicColor = prefs.getBoolean("dynamicColor", d.dynamicColor),
             tempUnit = enumOf("tempUnit", TempUnit.values(), d.tempUnit),
+            currentUnits = enumOf("currentUnits", CurrentUnits.values(), d.currentUnits),
             sampleSeconds = prefs.getInt("sampleSeconds", d.sampleSeconds),
             resumeAfterRestart = prefs.getBoolean("resumeAfterRestart", d.resumeAfterRestart),
             chargeAlarm = prefs.getBoolean("chargeAlarm", d.chargeAlarm),
@@ -97,6 +106,7 @@ class SettingsStore(context: Context) {
             .putString("theme", s.theme.name)
             .putBoolean("dynamicColor", s.dynamicColor)
             .putString("tempUnit", s.tempUnit.name)
+            .putString("currentUnits", s.currentUnits.name)
             .putInt("sampleSeconds", s.sampleSeconds)
             .putBoolean("resumeAfterRestart", s.resumeAfterRestart)
             .putBoolean("chargeAlarm", s.chargeAlarm)

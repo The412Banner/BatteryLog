@@ -388,4 +388,146 @@ class LogicTest {
         val noClk = com.the412banner.batterylog.hud.HudText.parts(v.copy(gpuMhz = Float.NaN), setOf(com.the412banner.batterylog.hud.HudMetric.GpuMhz), com.the412banner.batterylog.TempUnit.C)
         assertEquals("GPU\u00A0—\u00A0MHz", com.the412banner.batterylog.hud.HudText.plain(noClk, true))
     }
+
+    // ---- battery units: the charge counter and the current are scaled independently ----
+
+    /** Feeds [steps] readings 30 s apart whose energy counter implies [watts]. */
+    private fun feed(
+        d: CurrentUnitDetector,
+        raw: Int,
+        watts: Double,
+        steps: Int = 4,
+        voltageMv: Int = 3_800,
+        stepMs: Long = 30_000L,
+    ) {
+        var t = 1_000_000L
+        var e = 5_000_000_000L
+        val perStep = (watts * stepMs / 3.6e-3).toLong()
+        repeat(steps) {
+            d.observe(CurrentUnitDetector.Reading(t, raw, 0, e, voltageMv, 50, 0, false, 0, 3))
+            e -= perStep
+            t += stepMs
+        }
+    }
+
+    @Test
+    fun learnsCurrentScaleFromEnergyCounter() {
+        // POCO / MIUI: counter in mAh (so the old heuristic said "milli") but current in µA.
+        assertTrue(BatteryUnits.isMilli(2_500, 50))
+        val poco = CurrentUnitDetector()
+        feed(poco, raw = 750_000, watts = 2.85)
+        assertEquals(CurrentScale.Micro, poco.decided)
+
+        // Realme: counter in µAh but current in mA -> was read as 2 mA / 0.001 W.
+        assertTrue(!BatteryUnits.isMilli(2_500_000, 50))
+        val realme = CurrentUnitDetector()
+        feed(realme, raw = 2_000, watts = 7.6)
+        assertEquals(CurrentScale.Milli, realme.decided)
+
+        // Honor: both really are mAh / mA — the case the old heuristic was written for.
+        val honor = CurrentUnitDetector()
+        feed(honor, raw = 2_000, watts = 7.6)
+        assertEquals(CurrentScale.Milli, honor.decided)
+
+        // A normal phone: both really are µAh / µA.
+        val pixel = CurrentUnitDetector()
+        feed(pixel, raw = 750_000, watts = 2.85)
+        assertEquals(CurrentScale.Micro, pixel.decided)
+    }
+
+    @Test
+    fun learnsCurrentScaleFromLevelRateWhenNoEnergyCounter() {
+        val d = CurrentUnitDetector()
+        var t = 1_000_000L
+        var cap = 90
+        repeat(4) {
+            d.observe(CurrentUnitDetector.Reading(t, 600_000, 0, 0, 3_800, cap, 0, false, 0, 3))
+            t += 300_000L
+            cap -= 1
+        }
+        assertEquals(CurrentScale.Micro, d.decided)
+    }
+
+    @Test
+    fun scaleNeedsThreeAgreeingSamples() {
+        val d = CurrentUnitDetector()
+        var t = 1_000_000L
+        var e = 5_000_000_000L
+        fun step(raw: Int) {
+            d.observe(CurrentUnitDetector.Reading(t, raw, 0, e, 3_800, 50, 0, false, 0, 3))
+            e -= (2.85 * 30_000 / 3.6e-3).toLong()
+            t += 30_000L
+        }
+        repeat(4) { step(750_000) }
+        assertEquals(CurrentScale.Micro, d.decided)
+        // One contradicting pair is not enough to flip a decided device...
+        step(2_000)
+        assertEquals(CurrentScale.Micro, d.decided)
+        // ...three in a row are.
+        repeat(2) { step(2_000) }
+        assertEquals(CurrentScale.Milli, d.decided)
+    }
+
+    @Test
+    fun learnsCurrentScaleAtTheLiveCadence() {
+        // The Now screen refreshes every 2 s. That must be enough to learn, otherwise a phone would stay
+        // wrong for as long as it is only being watched instead of recorded.
+        val d = CurrentUnitDetector()
+        var t = 1_000_000L
+        var e = 5_000_000_000L
+        val perStep = (2.85 * 2_000 / 3.6e-3).toLong()
+        repeat(4) {
+            d.observe(CurrentUnitDetector.Reading(t, 750_000, 0, e, 3_800, 50, 0, false, 0, 3))
+            e -= perStep
+            t += 2_000L
+        }
+        assertEquals(CurrentScale.Micro, d.decided)
+    }
+
+    @Test
+    fun staysDefaultWhenNothingCanBeMeasured() {
+        val d = CurrentUnitDetector()
+        // Flat energy counter and a flat level: no anchor at all.
+        feed(d, raw = 750_000, watts = 0.0)
+        assertNull(d.decided)
+    }
+
+    @Test
+    fun rejectsImpossibleReadings() {
+        // 750 A at 3.8 V would be 2850 W.
+        assertTrue(BatteryUnits.watts(3_800, 750_000_000).isNaN())
+        assertEquals(-2.85f, BatteryUnits.watts(3_800, -750_000), 0.01f)
+        assertTrue(!BatteryUnits.plausibleCurrentMa(750_000.0))
+        assertTrue(BatteryUnits.plausibleCurrentMa(-2_500.0))
+        // A kernel reporting µV where mV was expected is treated as "not reported".
+        assertTrue(!BatteryUnits.plausibleVoltageMv(3_800_000))
+        assertTrue(BatteryUnits.plausibleVoltageMv(3_800))
+        assertTrue(BatteryUnits.plausibleVoltageMv(8_700))     // 2S handheld pack
+    }
+
+    private fun logRows(currentRaw: Long, watts: Double, count: Int = 40): List<String> =
+        (0 until count).map { i ->
+            val t = 1_794_777_618_000L + i * 30_000L
+            val cap = 90 - i
+            val energy = 5_000_000_000L - (watts * 30_000 / 3.6e-3).toLong() * i
+            "$t,2026-11-15T16:20:18,0,$cap,discharging,unplugged,3800,$currentRaw,$energy,$energy,300,good"
+        }
+
+    @Test
+    fun correctsWrongScaleInExistingLogs() {
+        // Written by an old build on a POCO: the µA value was multiplied by 1000.
+        val poco = CsvLog.parse(csv(logRows(currentRaw = 750_000_000L, watts = 2.85))).set
+        assertEquals(-750_000, poco.ua[0])
+        assertEquals(-2.85f, poco.watts(0), 0.05f)
+
+        // Written on a Realme: a mA value logged as if it were µA (2 mA / 0.001 W).
+        val realme = CsvLog.parse(csv(logRows(currentRaw = 2_000L, watts = 7.6))).set
+        assertEquals(-2_000_000, realme.ua[0])
+        assertEquals(-7.6f, realme.watts(0), 0.1f)
+
+        // A log that already reads correctly is left exactly as it is.
+        val correct = CsvLog.parse(csv(logRows(currentRaw = 750_000L, watts = 2.85))).set
+        assertEquals(-750_000, correct.ua[0])
+        assertEquals(-2.85f, correct.watts(0), 0.05f)
+    }
 }

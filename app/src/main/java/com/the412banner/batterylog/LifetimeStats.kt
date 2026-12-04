@@ -35,8 +35,8 @@ object LifetimeStats {
             val d = designMah ?: return null
             return d - f
         }
-        val ocvMv: Int? get() = int("voltage_ocv")?.let { (it / 1000).toInt() }?.takeIf { it > 0 }
-        val vmaxMv: Int? get() = int("voltage_max")?.let { (it / 1000).toInt() }?.takeIf { it > 0 }
+        val ocvMv: Int? get() = int("voltage_ocv")?.let { (it / 1000).toInt() }?.takeIf { BatteryUnits.plausibleVoltageMv(it) }
+        val vmaxMv: Int? get() = int("voltage_max")?.let { (it / 1000).toInt() }?.takeIf { BatteryUnits.plausibleVoltageMv(it) }
         val tempC: Double? get() = int("temp")?.let { it / 10.0 }
         val technology: String? get() = values["technology"]
         val model: String? get() = values["model_name"]

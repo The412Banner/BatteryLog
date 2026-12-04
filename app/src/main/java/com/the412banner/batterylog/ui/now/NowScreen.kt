@@ -100,12 +100,20 @@ class NowViewModel(private val app: BatteryLogApp) : ViewModel() {
     @Volatile private var rates: Analysis.Rates? = null
     @Volatile private var averages: com.the412banner.batterylog.Averages.Result? = null
     @Volatile private var ratesAt = 0L
+    @Volatile private var liveGeneration = -1
     private val liveBuffer = ArrayDeque<BatteryInfo>()
 
     private val ticks = flow {
         while (true) {
             val b = BatteryInfo.read(app)
+            // A unit correction makes the buffered samples incomparable (they were read with the old
+            // scale), so the sparkline restarts instead of drawing a 1000× cliff.
+            val gen = app.units.decision.value.generation
             synchronized(liveBuffer) {
+                if (gen != liveGeneration) {
+                    liveBuffer.clear()
+                    liveGeneration = gen
+                }
                 liveBuffer.addLast(b)
                 while (liveBuffer.size > 1 && b.time - liveBuffer.first().time > 30 * 60_000L) liveBuffer.removeFirst()
             }
