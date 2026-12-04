@@ -103,6 +103,8 @@ class BatteryLogService : Service() {
     private var receiverRegistered = false
     private var lastNotifyAt = 0L
     private var lastCleanupAt = 0L
+    /** Unit-decision generation this file was opened with; a change means "start a new file". */
+    private var scaleGeneration = -1
 
     private val settings get() = BatteryLogApp.get(this).settings
 
@@ -202,7 +204,7 @@ class BatteryLogService : Service() {
 
     // ---- logging ----
 
-    private fun startLogging() {
+    private fun startLogging(reschedule: Boolean = true) {
         if (_state.value.recording) return
         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
         wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "BatteryLog::sampler").apply {
@@ -213,12 +215,13 @@ class BatteryLogService : Service() {
         val f = File(logDir(this), "battery_log_$stamp.csv")
         runCatching { f.appendText(CSV_HEADER + "\n") }
         logFile = f
+        scaleGeneration = BatteryLogApp.get(this).units.decision.value.generation
         _state.value = _state.value.copy(
             recording = true, logPath = f.absolutePath, startedAt = System.currentTimeMillis(), samples = 0,
             intervalSec = settings.current().sampleSeconds,
         )
         handler.removeCallbacks(sampler)
-        handler.post(sampler)
+        if (reschedule) handler.post(sampler)
     }
 
     private fun stopLogging() {
@@ -232,19 +235,28 @@ class BatteryLogService : Service() {
     private fun sampleOnce() {
         val f = logFile ?: return
         val now = System.currentTimeMillis()
-        val sticky = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
-        val voltageMv = sticky?.getIntExtra(BatteryManager.EXTRA_VOLTAGE, -1) ?: -1
-        val tempDecideg = sticky?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, -1) ?: -1
-        val statusInt = sticky?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
-        val pluggedInt = sticky?.getIntExtra(BatteryManager.EXTRA_PLUGGED, -1) ?: -1
-        val healthInt = sticky?.getIntExtra(BatteryManager.EXTRA_HEALTH, -1) ?: -1
-        val capacity = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
-        // Logs stay in µA / µAh even on phones that report mA / mAh.
-        val counterRaw = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CHARGE_COUNTER)
-        val milli = BatteryUnits.isMilli(counterRaw, capacity)
-        val currentUa = BatteryUnits.currentUa(bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW), milli)
-        val chargeUah = BatteryUnits.chargeUah(counterRaw, milli)
-        val energyNwh = bm.getLongProperty(BatteryManager.BATTERY_PROPERTY_ENERGY_COUNTER)
+        // One reading shared with the UI, the tile and the notification: same scale, same sign, same
+        // sanity rules. The raw properties are no longer read here, so a row can never disagree with
+        // what the screens show.
+        val b = BatteryInfo.read(this)
+        // The scale was just corrected for this device. A file must never mix two scales, so close
+        // it and start a fresh one — the parser then has one scale per file to work with. The sampler
+        // re-posts itself when this returns, so the new file must not schedule a second tick.
+        if (BatteryLogApp.get(this).units.decision.value.generation != scaleGeneration) {
+            stopLogging()
+            startLogging(reschedule = false)
+            return
+        }
+        val voltageMv = b.voltageMv
+        val tempDecideg = b.tempDeci
+        val statusInt = b.statusCode
+        val pluggedInt = b.pluggedCode
+        val healthInt = b.healthCode
+        val capacity = b.capacityPct
+        // Logs stay in µA / µAh on every device, whatever the kernel reported.
+        val currentUa = if (b.currentMa.isNaN()) 0 else Math.round(b.currentMa * 1000).toInt()
+        val chargeUah = b.chargeCounterUah
+        val energyNwh = b.energyNwh
 
         val iso = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss", Locale.US).format(Date(now))
         val line = "$now,$iso,${SystemClock.elapsedRealtime()},$capacity," +

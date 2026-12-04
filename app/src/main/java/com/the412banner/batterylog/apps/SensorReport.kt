@@ -104,7 +104,12 @@ object SensorReport {
         val s = runCatching { ctx.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED)) }.getOrNull()
         val counter = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CHARGE_COUNTER)
         val cap = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
-        appendLine("units: " + if (com.the412banner.batterylog.BatteryUnits.isMilli(counter, cap)) "mA / mAh (BatteryLog converts)" else "µA / µAh")
+        // The counter and the current are decided independently — show both, plus where the current
+        // decision came from, so a bad phone can be diagnosed from this file alone.
+        val d = BatteryLogApp.get(ctx).units.decision.value
+        appendLine("counter units: " + if (com.the412banner.batterylog.BatteryUnits.isMilli(counter, cap)) "mAh (BatteryLog converts)" else "µAh")
+        appendLine("current units: ${d.scale.label} (${d.source.label}), generation ${d.generation}")
+        appendLine("current sign: " + if (d.signFlipped) "flipped (kernel reports discharge as positive)" else "as reported")
         appendLine("CURRENT_NOW=${bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW)}")
         appendLine("CURRENT_AVERAGE=${bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_AVERAGE)}")
         appendLine("CHARGE_COUNTER=${bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CHARGE_COUNTER)}")

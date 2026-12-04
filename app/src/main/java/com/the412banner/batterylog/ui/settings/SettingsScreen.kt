@@ -52,6 +52,7 @@ import com.the412banner.batterylog.AppSettings
 import com.the412banner.batterylog.BatteryLogApp
 import com.the412banner.batterylog.BatteryLogService
 import com.the412banner.batterylog.BuildConfig
+import com.the412banner.batterylog.CurrentUnits
 import com.the412banner.batterylog.Fmt
 import com.the412banner.batterylog.TempUnit
 import com.the412banner.batterylog.ThemeMode
@@ -75,10 +76,18 @@ fun SettingsScreen(openUpdates: () -> Unit) {
     val settings by app.settings.flow.collectAsStateWithLifecycle()
     val service by BatteryLogService.state.collectAsStateWithLifecycle()
     val update by app.updates.state.collectAsStateWithLifecycle()
+    val units by app.units.decision.collectAsStateWithLifecycle()
     SettingsContent(
         settings = settings,
         serviceActive = service.active,
         updateAvailable = update is UpdateState.Available,
+        unitHint = when {
+            settings.currentUnits != CurrentUnits.Auto ->
+                "Fixed at ${units.scale.label}. Auto is right for almost every phone."
+            units.source == com.the412banner.batterylog.ScaleSource.Default ->
+                "Assuming µA (the Android standard) while this device is measured."
+            else -> "Reading ${units.scale.label} — ${units.source.label}."
+        },
         actions = SettingsActions(
             change = { f ->
                 val before = app.settings.current()
@@ -98,7 +107,13 @@ fun SettingsScreen(openUpdates: () -> Unit) {
 }
 
 @Composable
-fun SettingsContent(settings: AppSettings, serviceActive: Boolean, updateAvailable: Boolean, actions: SettingsActions) {
+fun SettingsContent(
+    settings: AppSettings,
+    serviceActive: Boolean,
+    updateAvailable: Boolean,
+    actions: SettingsActions,
+    unitHint: String = "",
+) {
     val c = LocalChartColors.current
     val s = settings
     val set = actions.change
@@ -117,6 +132,18 @@ fun SettingsContent(settings: AppSettings, serviceActive: Boolean, updateAvailab
             Spacer(Modifier.height(8.dp))
             Label("Temperature")
             Segmented(listOf("°C", "°F"), if (s.tempUnit == TempUnit.C) 0 else 1) { i -> set { it.copy(tempUnit = if (i == 0) TempUnit.C else TempUnit.F) } }
+            Spacer(Modifier.height(8.dp))
+            // Auto is right for almost every phone; the two explicit options exist for the ones whose
+            // kernel reports were read with the wrong scale and could not be recognised automatically.
+            Label("Current units")
+            Segmented(listOf("Auto", "µA", "mA"), s.currentUnits.ordinal) { i ->
+                set { it.copy(currentUnits = CurrentUnits.entries[i]) }
+            }
+            Text(
+                unitHint.ifBlank { "Auto learns it from this device's energy counter." },
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
         }
 
         SectionCard("Logging", Icons.Rounded.Tune, tint = c.current) {

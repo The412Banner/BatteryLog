@@ -16,6 +16,9 @@ class BatteryLogApp : Application() {
         private set
     lateinit var updates: UpdateRepository
         private set
+    /** Learns/remembers whether this device reports CURRENT_NOW in µA or mA. */
+    lateinit var units: UnitResolver
+        private set
 
     override fun onCreate() {
         super.onCreate()
@@ -37,6 +40,7 @@ class BatteryLogApp : Application() {
         settings = SettingsStore(ctx)
         logs = LogRepository(ctx)
         updates = UpdateRepository(ctx, settings)
+        units = UnitResolver(ctx, settings)
     }
 
     companion object {

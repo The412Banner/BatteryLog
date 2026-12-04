@@ -8,6 +8,7 @@ import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.Thermostat
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import com.the412banner.batterylog.BatteryUnits
 import com.the412banner.batterylog.SampleSet
 import com.the412banner.batterylog.TempUnit
 import com.the412banner.batterylog.ui.components.Series
@@ -48,25 +49,29 @@ enum class Metric(val label: String) {
     fun series(s: SampleSet, unit: TempUnit): Series = when (this) {
         Level -> Series.of(s) { s.cap[it].toFloat() }
         Power -> Series.of(s) { s.watts(it) }
-        Current -> Series.of(s) { i -> if (s.ua[i] == 0) Float.NaN else s.ua[i] / 1000f }
+        Current -> Series.of(s) { i -> if (BatteryUnits.plausibleCurrentUa(s.ua[i])) s.ua[i] / 1000f else Float.NaN }
         Voltage -> Series.of(s) { i -> if (s.mv[i] > 0) s.mv[i] / 1000f else Float.NaN }
         Temp -> Series.of(s) { i -> s.tempC(i).let { c -> if (unit == TempUnit.F && !c.isNaN()) c * 9f / 5f + 32f else c } }
     }
 
     fun axis(unit: TempUnit): (Float) -> String = when (this) {
-        Level -> { v -> "${v.toInt()}%" }
-        Power -> { v -> if (abs(v) >= 10f) "%.0fW".format(v) else "%.1fW".format(v) }
-        Current -> { v -> if (abs(v) >= 1000f) "%.1fA".format(v / 1000f) else "%.0f".format(v) }
-        Voltage -> { v -> "%.2f".format(v) }
-        Temp -> { v -> "%.0f°".format(v) }
+        Level -> { v -> if (v.isNaN()) "—" else "${v.toInt()}%" }
+        Power -> { v ->
+            if (v.isNaN()) "—" else if (abs(v) >= 10f) "%.0fW".format(v) else "%.1fW".format(v)
+        }
+        Current -> { v ->
+            if (v.isNaN()) "—" else if (abs(v) >= 1000f) "%.1fA".format(v / 1000f) else "%.0f".format(v)
+        }
+        Voltage -> { v -> if (v.isNaN()) "—" else "%.2f".format(v) }
+        Temp -> { v -> if (v.isNaN()) "—" else "%.0f°".format(v) }
     }
 
     fun value(unit: TempUnit): (Float) -> String = when (this) {
-        Level -> { v -> "${v.toInt()} %" }
-        Power -> { v -> (if (v >= 0f) "+" else "−") + "%.2f W".format(abs(v)) }
-        Current -> { v -> (if (v >= 0f) "+" else "−") + "%,.0f mA".format(abs(v)) }
-        Voltage -> { v -> "%.3f V".format(v) }
-        Temp -> { v -> if (unit == TempUnit.F) "%.1f °F".format(v) else "%.1f °C".format(v) }
+        Level -> { v -> if (v.isNaN()) "—" else "${v.toInt()} %" }
+        Power -> { v -> if (v.isNaN()) "—" else (if (v >= 0f) "+" else "−") + "%.2f W".format(abs(v)) }
+        Current -> { v -> if (v.isNaN()) "—" else (if (v >= 0f) "+" else "−") + "%,.0f mA".format(abs(v)) }
+        Voltage -> { v -> if (v.isNaN()) "—" else "%.3f V".format(v) }
+        Temp -> { v -> if (v.isNaN()) "—" else if (unit == TempUnit.F) "%.1f °F".format(v) else "%.1f °C".format(v) }
     }
 
     val fixedMin: Float? get() = if (this == Level) 0f else null
